@@ -97,6 +97,7 @@ class WarmSandboxPool:
             read_only=True,                                  # 根文件系统只读
             tmpfs={self.config.workdir: "size=64m,mode=1777"},  # 仅允许 64MB 内存临时工作区读写
             mem_limit=self.config.mem_limit,                 # 内存硬上限
+            memswap_limit=self.config.mem_limit,             # 禁用 Swap 溢出，强制总内存硬顶 256m
             nano_cpus=self.config.nano_cpus,                 # CPU 硬上限
             pids_limit=self.config.pids_limit,               # 进程数硬上限（防 Fork 炸弹）
             cap_drop=["ALL"],                                # 移除全部 Linux Capabilities

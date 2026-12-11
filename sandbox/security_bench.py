@@ -41,6 +41,7 @@ def _cold_start_once(client: docker.DockerClient, cfg: SandboxConfig, code: str)
         read_only=True,
         tmpfs={cfg.workdir: "size=64m,mode=1777"},
         mem_limit=cfg.mem_limit,
+        memswap_limit=cfg.mem_limit,
         nano_cpus=cfg.nano_cpus,
         pids_limit=cfg.pids_limit,
         cap_drop=["ALL"],
@@ -156,7 +157,7 @@ async def run_module2_security(pool: WarmSandboxPool) -> list[dict[str, Any]]:
         ),
         (
             "4. 300MB 内存炸弹 (OOM)",
-            "mem_limit='256m'",
+            "mem_limit=memswap_limit='256m'",
             "a = bytearray(300 * 1024 * 1024); print(len(a))",
             5,
             lambda r: r.exit_code == 137 or r.exit_code != 0,
