@@ -1,9 +1,11 @@
-"""Benchmark & security verification suite (Modules 1-3) for Agent Sandbox Runtime.
+"""Benchmark & security verification suite (Modules 1-3 & 5) for Agent Sandbox Runtime.
 
 Outputs resume-ready Markdown tables for:
 - Module 1: Cold Start vs Stateless Warm Pool vs Stateful Session performance (avg, P95, speedup)
 - Module 2: 6 real red-team security attacks verified against Docker container hardening
 - Module 3: AST static security scanner accuracy & zero false-positive verification
+- Module 5: Sync Threading (RLock/Condition) vs Asyncio (Queue/Semaphore) resource comparison
+            + real Docker pool high-concurrency Semaphore backpressure verification
 """
 
 from __future__ import annotations
@@ -11,7 +13,9 @@ from __future__ import annotations
 import asyncio
 import math
 import statistics
+import threading
 import time
+import tracemalloc
 from typing import Any
 
 import docker
@@ -231,8 +235,158 @@ def run_module3_ast() -> list[dict[str, Any]]:
     return results
 
 
+async def _bench_asyncio_scheduler(concurrency: int = 200, slots: int = 4, io_sec: float = 0.02) -> dict[str, Any]:
+    """Measure single-thread asyncio (Queue + Semaphore) scheduler overhead."""
+    queue: asyncio.Queue[int] = asyncio.Queue(maxsize=slots)
+    sem = asyncio.Semaphore(slots)
+    for i in range(slots):
+        queue.put_nowait(i)
+
+    peak_threads = threading.active_count()
+
+    async def worker() -> None:
+        nonlocal peak_threads
+        async with sem:
+            token = await queue.get()
+            peak_threads = max(peak_threads, threading.active_count())
+            await asyncio.sleep(io_sec)
+            await queue.put(token)
+
+    tracemalloc.start()
+    wall_start = time.perf_counter()
+    cpu_start = time.process_time()
+
+    await asyncio.gather(*(worker() for _ in range(concurrency)))
+
+    cpu_ms = round((time.process_time() - cpu_start) * 1000, 2)
+    wall_ms = round((time.perf_counter() - wall_start) * 1000, 2)
+    _, peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    return {
+        "peak_threads": peak_threads,
+        "peak_mem_kb": round(peak_bytes / 1024, 1),
+        "cpu_ms": cpu_ms,
+        "wall_ms": wall_ms,
+        "cpu_pct": round((cpu_ms / max(wall_ms, 0.1)) * 100, 2),
+    }
+
+
+def _bench_threading_scheduler(concurrency: int = 200, slots: int = 4, io_sec: float = 0.02) -> dict[str, Any]:
+    """Measure sync multi-threading (RLock + Condition) scheduler overhead."""
+    lock = threading.RLock()
+    cond = threading.Condition(lock)
+    available = list(range(slots))
+    peak_threads = threading.active_count()
+    peak_lock = threading.Lock()
+    start_barrier = threading.Barrier(concurrency)
+
+    def worker() -> None:
+        nonlocal peak_threads
+        start_barrier.wait()
+        with peak_lock:
+            cur = threading.active_count()
+            if cur > peak_threads:
+                peak_threads = cur
+        with cond:
+            while not available:
+                cond.wait()
+            token = available.pop()
+        time.sleep(io_sec)
+        with cond:
+            available.append(token)
+            cond.notify()
+
+    tracemalloc.start()
+    wall_start = time.perf_counter()
+    cpu_start = time.process_time()
+
+    threads = [threading.Thread(target=worker) for _ in range(concurrency)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    cpu_ms = round((time.process_time() - cpu_start) * 1000, 2)
+    wall_ms = round((time.perf_counter() - wall_start) * 1000, 2)
+    _, peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    return {
+        "peak_threads": peak_threads,
+        "peak_mem_kb": round(peak_bytes / 1024, 1),
+        "cpu_ms": cpu_ms,
+        "wall_ms": wall_ms,
+        "cpu_pct": round((cpu_ms / max(wall_ms, 0.1)) * 100, 2),
+    }
+
+
+async def run_module5_concurrency_and_backpressure() -> dict[str, Any]:
+    """Module 5: 5A Sync Threading vs Asyncio resource comparison + 5B real Docker Semaphore backpressure."""
+    print("\n" + "=" * 70)
+    print("Module 5A: Concurrency Model Resource Comparison (200 concurrent, 4 slots)")
+    print("=" * 70)
+
+    # Run asyncio first so threading stack/heap allocations do not skew asyncio measurements
+    async_stats = await _bench_asyncio_scheduler(concurrency=200, slots=4, io_sec=0.02)
+    thread_stats = _bench_threading_scheduler(concurrency=200, slots=4, io_sec=0.02)
+
+    print("| 并发模型 (200 并发, 4 槽位) | 峰值活跃线程数 | Python 堆内存峰值 (KB) | 调度 CPU 耗时 (ms) | 等待期平均 CPU 占比 |")
+    print("| :--- | :---: | :---: | :---: | :---: |")
+    print(
+        f"| 原仓库模型 (Threading + RLock/Condition) | {thread_stats['peak_threads']} | "
+        f"{thread_stats['peak_mem_kb']} | {thread_stats['cpu_ms']} | {thread_stats['cpu_pct']}% |"
+    )
+    print(
+        f"| 本项目模型 (Asyncio + Queue/Semaphore) | {async_stats['peak_threads']} | "
+        f"{async_stats['peak_mem_kb']} | {async_stats['cpu_ms']} | {async_stats['cpu_pct']}% |"
+    )
+
+    print("\n" + "=" * 70)
+    print("Module 5B: Real Docker Pool High-Concurrency Backpressure Test (10 concurrent, max_total=4)")
+    print("=" * 70)
+
+    bp_pool = WarmSandboxPool(SandboxConfig(pool_size=2, max_total=4, timeout=5))
+    await bp_pool.warmup()
+    peak_alive = 0
+    stop_sampling = False
+
+    async def sampler() -> None:
+        nonlocal peak_alive
+        while not stop_sampling:
+            s = bp_pool.stats()
+            alive = s["total_created"] - s["total_destroyed"]
+            if alive > peak_alive:
+                peak_alive = alive
+            await asyncio.sleep(0.02)
+
+    sampler_task = asyncio.create_task(sampler())
+    try:
+        t0 = time.perf_counter()
+        results = await asyncio.gather(
+            *(bp_pool.execute("import time; time.sleep(0.5); print('ok')", session_id=None) for _ in range(10))
+        )
+        total_ms = round((time.perf_counter() - t0) * 1000, 2)
+    finally:
+        stop_sampling = True
+        await sampler_task
+        await bp_pool.close()
+
+    all_ok = all(r.exit_code == 0 and r.stdout.strip() == "ok" for r in results)
+    bounded = peak_alive <= 4
+    print(f"10 并发慢任务全部成功: {'PASS' if all_ok else 'FAIL'} (总耗时 {total_ms} ms)")
+    print(f"峰值存活容器数: {peak_alive} <= max_total(4) -> {'PASS (无容器雪崩)' if bounded else 'FAIL'}")
+
+    return {
+        "threading": thread_stats,
+        "asyncio": async_stats,
+        "backpressure": {"all_ok": all_ok, "peak_alive": peak_alive, "max_total": 4, "total_ms": total_ms},
+    }
+
+
 async def main() -> None:
     run_module3_ast()
+    await run_module5_concurrency_and_backpressure()
 
     cfg = SandboxConfig(pool_size=2, max_total=6, timeout=5)
     pool = WarmSandboxPool(cfg)
