@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Verify imports & syntax
+        run: |
+          python -m py_compile sandbox/pool.py sandbox/api.py sandbox/security_bench.py agent/graph.py agent/trajectory_logger.py
+          python -c "import sandbox.pool, sandbox.api, agent.graph, agent.trajectory_logger; print('Imports OK')"
+
+      - name: Run Module 3 AST static security scanner tests
+        run: |
+          python -c "from sandbox.security_bench import run_module3_ast; res = run_module3_ast(); assert all(r['passed'] for r in res), res"
+
+      - name: Run Module 5A concurrency scheduler benchmark
+        run: |
+          python -c "import asyncio; from sandbox.security_bench import _bench_asyncio_scheduler, _bench_threading_scheduler; a = asyncio.run(_bench_asyncio_scheduler()); t = _bench_threading_scheduler(); assert a['peak_threads'] < t['peak_threads']; print('Asyncio:', a, 'Threading:', t)"
